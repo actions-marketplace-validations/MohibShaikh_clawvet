@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.30.2
+
+**Command line**
+
+- `clawvet` with no arguments shows a start screen with the owl and four
+  commands to begin with. The owl is also at the top of `clawvet init` and
+  `clawvet --help`. Scans, audits, the install gate and piped output have no
+  owl.
+- A blocked skill whose score is below F now shows its grade in red with the
+  reason, such as `C, blocked: critical finding`. The grade itself, the JSON
+  output and exit codes are the same.
+- The scan report no longer says "inspection incomplete" twice.
+
+**Detection**
+
+- `npm install -g` for the same package now counts once toward the score when
+  a sentence ends right after the name. "tool`." and "tool" used to count as
+  two packages.
+
+**Web page**
+
+- The page at clawvet.vercel.app opens with the answer: install it, read it
+  first, or don't, and why in plain words. One box takes a skill name, a link
+  or pasted text.
+- Warnings about the same line are grouped, and a pass now says that only one
+  file was read and how many warnings are left.
+- A failed fetch no longer leaves the previous skill's result on screen.
+
+**Docs**
+
+- The README is shorter. The details moved to `docs/audit-and-init.md`,
+  `docs/development.md`, `docs/ci.md` and `docs/benchmarks.md`.
+- The npm page shows the same README as GitHub.
+
 ## 0.30.1
 
 **Detection**
