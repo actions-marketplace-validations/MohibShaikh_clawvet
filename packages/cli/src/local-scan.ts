@@ -1,14 +1,21 @@
 import { basename, dirname } from "node:path";
-import { scanSkill } from "@clawvet/shared";
+import { prepareShellFacts, scanSkill } from "@clawvet/shared";
 import type { ScanResult } from "@clawvet/shared";
 import { assembleSkill, coverageReason, coverageWarning, type AssemblyResult } from "./assemble.js";
-import { applyProfile, type Profile } from "./policy.js";
+import { decide } from "./decide.js";
+import { applyProfile, missingScriptsAsFiles, withDataflowGap, type Profile } from "./policy.js";
 
 export type LocalScanResult = ScanResult & { coverage: AssemblyResult["coverage"] };
 
 export function applyCoverage(result: ScanResult, assembly: AssemblyResult, profile: Profile = "default"): LocalScanResult {
+  // Code the dataflow pass never reached is a coverage gap on every path
+  // (audit, badge, watch, review), not only scan and gate.
+  // A missing script is the author's to fix, so here it is reported as before;
+  // only the install gate lets an otherwise clean skill through with one.
+  assembly = missingScriptsAsFiles(withDataflowGap(result.findings, assembly));
   const { block, ask } = applyProfile(assembly.coverage, profile);
-  if (block.length) {
+  const { action, by } = decide({ result, coverage: { block, ask } });
+  if (action === "block" && by === "coverage") {
     // Coverage failure is not a malware score. Preserve the partial findings but
     // explicitly fail the scan and override its recommendation outside scoring,
     // ignore policies, and cache storage.
@@ -20,7 +27,7 @@ export function applyCoverage(result: ScanResult, assembly: AssemblyResult, prof
   // inspection as failed. A baseline accepts a known gap.
   const status = ask.some((gap) => assembly.coverage.issues.includes(gap)) ? "failed" : result.status;
   // A reviewable gap lowers a clean verdict to warn and leaves a worse one alone.
-  if (ask.length && result.recommendation === "approve") {
+  if (action === "warn" && by === "coverage") {
     return { ...result, status, recommendation: "warn", summary: coverageWarning(ask), coverage: assembly.coverage };
   }
   return { ...result, status, coverage: assembly.coverage };
@@ -31,6 +38,7 @@ export async function scanLocalSkill(
   options: Parameters<typeof scanSkill>[1] = {},
   profile: Profile = "default",
 ): Promise<LocalScanResult> {
+  await prepareShellFacts();
   const assembly = assembleSkill(dirname(skillFile), undefined, basename(skillFile));
   const result = await scanSkill(assembly.content, { ...options, files: assembly.coverage.files });
   return applyCoverage(result, assembly, profile);

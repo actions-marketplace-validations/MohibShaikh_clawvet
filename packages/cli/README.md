@@ -38,6 +38,14 @@ clawvet scan https://github.com/owner/repo/tree/main/skills/weather --remote
 clawvet watch --threshold 50
 ```
 
+## Claude Code install gate (opt-in)
+
+```bash
+clawvet init --install-gate
+```
+
+This adds a `PreToolUse` hook that judges a write into a skill folder before it lands. It allows, asks, or denies. Claude Code's docs do not say what a hook's `ask` does outside `default` permission mode, so in the other modes it denies where it would have asked. Details are in the [repository README](https://github.com/MohibShaikh/clawvet#claude-code-install-gate-opt-in).
+
 ## Install-time gate (`clawvet gate`)
 
 `clawvet gate` hooks into OpenClaw's [`security.installPolicy`](https://docs.openclaw.ai/tools/skills-config) so every staged skill install and update is checked before commit.
@@ -78,7 +86,7 @@ Seven passes run across `SKILL.md` and every referenced script (Passes 1-6 are s
 GitHub Action (with optional sticky PR **Permissions Diff** comment and SARIF upload):
 
 ```yaml
-- uses: MohibShaikh/clawvet@v0.20.1
+- uses: MohibShaikh/clawvet@v0.30.0
   with:
     path: skills/my-skill
     fail-on: high

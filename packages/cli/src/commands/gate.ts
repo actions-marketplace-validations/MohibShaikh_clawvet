@@ -2,15 +2,17 @@ import { checkApproval } from "../review.js";
 import { existsSync, lstatSync, statSync, realpathSync } from "node:fs";
 import { join, basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { diffCapabilities, newPermissions, rescore, scanSkill } from "@clawvet/shared";
-import type { Capability, Finding, Recommendation } from "@clawvet/shared";
+import { diffCapabilities, newPermissions, prepareShellFacts, rescore, scanSkill } from "@clawvet/shared";
+import type { Capability, Finding } from "@clawvet/shared";
 import { describePermission, locateCapabilities } from "../capabilities.js";
 import { ledgerDir, ledgerKey, pluginLedgerKey, readEntry, writeEntry } from "../ledger.js";
 import { assembleSkill, coverageReason, coverageWarning, type AssemblyResult } from "../assemble.js";
 import { assemblePlugin, detectPlugin, pluginCapabilities, splitPluginFindings } from "../plugin.js";
-import { applyProfile, type Profile } from "../policy.js";
+import { BLOCK_AT, classifyV2, decide, judgeFloors } from "../decide.js";
+import { applyProfile, withDataflowGap, type Profile } from "../policy.js";
 import { createSemanticJudge, judgmentGap, resolveSemanticConfig, SemanticUnavailableError, type SemanticJudgment } from "../semantic/judge.js";
-import { buildEvidence, classifyV2, createJudgeV2, UNINSPECTABLE, type EvidenceItem, type JudgedV2 } from "../semantic/judge2.js";
+import { buildEvidence, createJudgeV2, type EvidenceItem, type JudgedV2 } from "../semantic/judge2.js";
+import { canSettleOffline, createContractJudge, type ContractContext } from "../semantic/contract-judge.js";
 import { acceptCoverage, finishScan, startOsv, type PassOptions } from "../passes.js";
 import { loadBaselines } from "../suppress.js";
 
@@ -67,15 +69,6 @@ interface PolicyResponse {
   findings?: PolicyFinding[];
 }
 
-// approve/warn/block is already ClawVet's own vocabulary, so the mapping is
-// identity. Kept explicit so a change on either side is a compile error here
-// rather than a silently wrong verdict.
-const DECISION: Record<Recommendation, Decision> = {
-  approve: "allow",
-  warn: "warn",
-  block: "block",
-};
-
 // ClawVet grades severity for a human reading a report; installPolicy grades it
 // for a gate. medium and low are advisory either way.
 const SEVERITY: Record<Finding["severity"], PolicyFinding["severity"]> = {
@@ -93,7 +86,7 @@ const REASON_MAX = 1000;
 // A hard install gate inherits whichever one it is wired to, so the operator
 // picks: default to 76 so ordinary dual-use skills still install, and let a
 // stricter deployment lower it. See --block-at.
-const DEFAULT_BLOCK_AT = 76;
+const DEFAULT_BLOCK_AT = BLOCK_AT;
 
 // OpenClaw blocks a warn whose rendered review (title, target, reason, findings,
 // recovery guidance) exceeds 4,000 characters, rather than show part of it. Keep
@@ -201,8 +194,10 @@ export const DEFAULT_SEMANTIC_TIMEOUT_MS = 8000;
  */
 export interface SemanticGate {
   judge?: (content: string, timeoutMs?: number) => Promise<SemanticJudgment>;
-  /** The v2 judge, which decides the class from the skill and ClawVet's evidence. */
-  judgeV2?: (content: string, evidence: EvidenceItem[], timeoutMs?: number) => Promise<JudgedV2>;
+  /** The v2 or two-stage contract judge, which decides the class from the skill and ClawVet's evidence. */
+  judgeV2?: (content: string, evidence: EvidenceItem[], timeoutMs?: number, context?: ContractContext) => Promise<JudgedV2>;
+  /** Stage C offline fast-path: settle unambiguous benign/malicious skills without calling an LLM. */
+  cascade?: boolean;
   /** Milliseconds left for the judge, from the gate's absolute deadline. */
   timeoutMs?: number;
   unavailable?: string;
@@ -220,7 +215,8 @@ export function semanticGate(
       runs: options.semanticRuns ?? 1,
       cache: options.semanticCache ?? false,
     });
-    return { judge: createSemanticJudge(config), judgeV2: createJudgeV2(config), timeoutMs, onError };
+    const judgeV2 = config.mode === "contract" ? createContractJudge(config) : createJudgeV2(config);
+    return { judge: createSemanticJudge(config), judgeV2, cascade: config.cascade ?? false, timeoutMs, onError };
   } catch (err) {
     return { unavailable: err instanceof Error ? err.message : "semantic judge unavailable", onError };
   }
@@ -357,7 +353,12 @@ function printConfig(blockAt: number, options: GateOptions): void {
     );
   }
   if (options.semantic) {
-    try { resolveSemanticConfig(process.env); }
+    try {
+      resolveSemanticConfig(process.env, {
+        timeoutMs: options.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS,
+        runs: options.semanticRuns,
+      });
+    }
     catch (err) {
       process.stderr.write(
         `Note: --semantic requires an LLM API key in the gateway environment (${err instanceof Error ? err.message : "not configured"}). Ensure one of the passEnv variables is set where OpenClaw runs.\n`
@@ -607,6 +608,8 @@ export interface Evaluation {
   content?: string;
 }
 
+const PLUGIN_DATAFLOW_BUDGET_MS = 2000;
+
 /**
  * The gate's verdict for a staged skill folder, without stdin or exit. Never
  * throws: a scanner failure is a block, as on the command line.
@@ -618,6 +621,8 @@ export async function evaluateSkill(
     target?: "skill" | "plugin";
     /** Epoch ms by which a plugin verdict must be ready; a scan predicted to overrun it blocks instead. */
     deadline?: number;
+    /** Optional override for the Tree-sitter dataflow time budget in ms. */
+    dataflowBudgetMs?: number;
   } = {},
 ): Promise<Evaluation> {
   const plugin = options.target === "plugin";
@@ -633,6 +638,8 @@ export async function evaluateSkill(
   let judgment: SemanticJudgment | undefined;
   try {
     if (lstatSync(skillDir).isSymbolicLink()) return block("ClawVet gate refuses a staged source that is a symlink.");
+    // Assembly reads shell constants with the bash parser.
+    await prepareShellFacts();
     const assembling = Date.now();
     assembly = plugin ? assemblePlugin(skillDir) : assembleSkill(skillDir, undefined, options.entryFile ?? "SKILL.md");
     // The scan takes up to about 2.6 times as long as assembly (measured on
@@ -659,7 +666,9 @@ export async function evaluateSkill(
     const semantic = options.semantic;
     const judging = semantic?.judge ? semantic.judge(assembly.content, semantic.timeoutMs) : undefined;
     judging?.catch(() => {}); // Settled below; never an unhandled rejection meanwhile.
+    const dataflowBudgetMs = options.dataflowBudgetMs ?? (plugin ? PLUGIN_DATAFLOW_BUDGET_MS : undefined);
     result = await scanSkill(assembly.content, { skillName: options.skillName ?? basename(skillDir), files: assembly.coverage.files,
+      ...(dataflowBudgetMs !== undefined ? { dataflowBudgetMs } : {}),
       // A plugin is one large scan per process; hashing it for a cache costs seconds.
       ...(plugin ? { skipCache: true } : {}) });
     if (judging) {
@@ -675,6 +684,10 @@ export async function evaluateSkill(
     const finished = await finishScan(result, assembly, osv, passes);
     result = finished.result;
     if (finished.osvErrors.length) process.stderr.write(`clawvet: OSV lookup incomplete: ${finished.osvErrors.join("; ")}\n`);
+    assembly = withDataflowGap(result.findings, assembly);
+    const postCoverage = applyProfile(assembly.coverage, options.profile);
+    if (postCoverage.block.length) return block(coverageReason(postCoverage.block), assembly);
+    ask = postCoverage.ask;
   } catch (err) {
     return block(`ClawVet gate failed to scan the staged ${plugin ? "plugin" : "skill"}: ${err instanceof Error ? err.message : "unknown error"}`);
   }
@@ -689,17 +702,12 @@ export async function evaluateSkill(
   const located = locateCapabilities(plugin && result.capabilities ? [...result.capabilities, ...pluginCapabilities(assembly)] : result.capabilities, assembly.coverage.files);
   const evaluated = { coverage: assembly.coverage, content: assembly.content, capabilities: located };
 
-  // A disqualifying indicator is a verdict on its own, independent of score.
-  const disqualified = result.findings.some((f) => f.disqualifying);
   // A grounded non-benign judgment is never an allow, whatever its findings
   // score: a "malicious" with one high finding scores under the warn line.
   const judged = judgment && !semanticFailure && judgment.verdict !== "benign";
-  const decision: Decision =
-    disqualified || result.riskScore >= blockAt
-      ? "block"
-      : DECISION[result.recommendation ?? "warn"] === "allow" && !judged
-        ? "allow"
-        : "warn";
+  // Gaps that ask are reported below, after a failed judge, which matters more.
+  const { action } = decide({ result, coverage: { block: [], ask: [] }, blockAt });
+  const decision: Decision = judged && action === "allow" ? "warn" : action;
   // Bounded, so the one JSON line on stdout stays small whatever a provider or
   // a skill put in a finding.
   // Lines are positions in the assembled bundle; the operator needs the file and
@@ -762,28 +770,50 @@ function policyFindings(all: Finding[], assembly: AssemblyResult): PolicyFinding
  */
 async function evaluateWithJudge(
   skillDir: string, assembly: AssemblyResult, coverage: ReturnType<typeof applyProfile>,
-  options: { blockAt?: number; skillName?: string; semantic?: SemanticGate; passes?: PassOptions }, blockAt: number,
+  options: { blockAt?: number; skillName?: string; profile?: Profile; semantic?: SemanticGate; passes?: PassOptions; dataflowBudgetMs?: number; target?: "skill" | "plugin" }, blockAt: number,
 ): Promise<Evaluation> {
   const semantic = options.semantic!;
   const passes = options.passes ?? {};
-  const evaluated: Omit<Evaluation, "response"> = { coverage: assembly.coverage, content: assembly.content };
+  const plugin = options.target === "plugin";
   const osv = startOsv(assembly.content, assembly.coverage.files, passes.osv);
-  let result = await scanSkill(assembly.content, { skillName: options.skillName ?? basename(skillDir), files: assembly.coverage.files });
-  const gaps = [...assembly.coverage.issues, ...assembly.coverage.warnings];
-  const evidence = buildEvidence(result, gaps);
-  // A disqualifying indicator or unreadable content blocks whatever the judge
-  // says (classifyV2, and every profile blocks UNINSPECTABLE rules), so don't ask it.
-  const skipJudge = result.findings.some((f) => f.disqualifying) || gaps.some((g) => UNINSPECTABLE.has(g.rule));
-  // The judge starts before the network passes finish, so their waits overlap.
-  const judging = skipJudge ? undefined : semantic.judgeV2!(assembly.content, evidence, semantic.timeoutMs);
-  judging?.catch(() => {});
+  const dataflowBudgetMs = options.dataflowBudgetMs ?? (plugin ? PLUGIN_DATAFLOW_BUDGET_MS : undefined);
+  let result = await scanSkill(assembly.content, {
+    skillName: options.skillName ?? basename(skillDir),
+    files: assembly.coverage.files,
+    ...(dataflowBudgetMs !== undefined ? { dataflowBudgetMs } : {}),
+  });
+  // Finish OSV and baseline suppression before building judge evidence (matching
+  // scan.ts) so OSV findings enter the judge packet and baselined findings do not.
   const finished = await finishScan(result, assembly, osv, passes);
   result = finished.result;
   if (finished.osvErrors.length) process.stderr.write(`clawvet: OSV lookup incomplete: ${finished.osvErrors.join("; ")}\n`);
+  assembly = withDataflowGap(result.findings, assembly);
+  coverage = applyProfile(assembly.coverage, options.profile);
+  const evaluated: Omit<Evaluation, "response"> = { coverage: assembly.coverage, content: assembly.content };
+  const gaps = [...assembly.coverage.issues, ...assembly.coverage.warnings];
+  const evidence = buildEvidence(result, gaps);
   evaluated.capabilities = locateCapabilities(result.capabilities, assembly.coverage.files);
-  const disqualified = result.findings.some((f) => f.disqualifying);
-  const staticAction: Decision = coverage.block.length || disqualified || result.riskScore >= blockAt ? "block"
-    : DECISION[result.recommendation ?? "warn"] === "allow" && !coverage.ask.length ? "allow" : "warn";
+  const { action: staticAction } = decide({ result, coverage, blockAt });
+  const { disqualified, findingsBlock, settled } = judgeFloors(result, gaps, blockAt);
+  if (semantic.cascade) {
+    const offline = canSettleOffline({ content: assembly.content, result, gaps, staticAction });
+    if (offline.settled) {
+      const findings = policyFindings(result.findings, assembly);
+      if (offline.classified.action === "allow") {
+        return { ...evaluated, response: { protocolVersion: PROTOCOL_VERSION, decision: "allow", findings } };
+      }
+      const reason = `ClawVet: ${offline.classified.verdict} (${offline.classified.why}).`;
+      return { ...evaluated, response: { protocolVersion: PROTOCOL_VERSION, decision: offline.classified.action, reason: reason.slice(0, REASON_MAX), findings } };
+    }
+  }
+  const judging = settled ? undefined : semantic.judgeV2!(assembly.content, evidence, semantic.timeoutMs, {
+    capabilities: evaluated.capabilities,
+    gaps,
+    staticAction,
+    disqualified,
+    findingsBlock,
+  });
+  judging?.catch(() => {});
   let judged: JudgedV2 | undefined, failure: string | undefined;
   if (judging) {
     try { judged = await judging; }
@@ -792,7 +822,6 @@ async function evaluateWithJudge(
       failure = err.message;
     }
   }
-  const findingsBlock = result.riskScore >= blockAt || result.findings.some((f) => f.severity === "critical");
   const c = classifyV2({ judgment: judged?.judgment, truncated: judged?.truncated ?? false, staticAction, disqualified, gaps, evidence, findingsBlock });
   const findings = policyFindings([...result.findings, ...(judged?.judgment.findings ?? [])], assembly);
   if (failure) {
